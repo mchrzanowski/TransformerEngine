@@ -97,8 +97,7 @@ def check_recipe_support(recipe: Recipe) -> None:
         recipe_supported, unsupported_reason = check_fp8_block_scaling_support()
     elif isinstance(recipe, MXFP8BlockScaling):
         recipe_supported, unsupported_reason = check_mxfp8_support()
-    if not recipe_supported:
-        raise RuntimeError(unsupported_reason)
+    assert recipe_supported, unsupported_reason
 
 
 def get_default_fp8_recipe() -> Recipe:
@@ -1170,7 +1169,37 @@ class MXFP8BlockScalingRecipeState(RecipeState):
         # TODO(ksivamani); Find better design for this, adding here to avoid circular import.
         from .tensor.mxfp8_tensor import MXFP8Quantizer
 
-        return [MXFP8Quantizer(self.dtype) for i in range(self.num_quantizers)]
+        if self.mode == "forward":
+
+            def _make_quantizer(idx: int) -> MXFP8Quantizer:
+                qparams = (
+                    self.recipe.fp8_quant_fwd_weight
+                    if idx % 3 == 1
+                    else self.recipe.fp8_quant_fwd_inp
+                )
+                return MXFP8Quantizer(
+                    fp8_dtype=self.dtype,
+                    rowwise=True,
+                    columnwise=True,
+                    with_2d_quantization=qparams.mxfp8_2d_quantization,
+                    with_double_quantization=qparams.mxfp8_double_quantization,
+                )
+
+            return [_make_quantizer(idx) for idx in range(self.num_quantizers)]
+
+        if self.mode == "backward":
+            return [
+                MXFP8Quantizer(
+                    fp8_dtype=self.dtype,
+                    rowwise=True,
+                    columnwise=True,
+                    with_2d_quantization=self.recipe.fp8_quant_bwd_grad.mxfp8_2d_quantization,
+                    with_double_quantization=self.recipe.fp8_quant_bwd_grad.mxfp8_double_quantization,
+                )
+                for _ in range(self.num_quantizers)
+            ]
+
+        raise ValueError(f"Unknown mode: {self.mode}")
 
 
 class Float8BlockScalingRecipeState(RecipeState):

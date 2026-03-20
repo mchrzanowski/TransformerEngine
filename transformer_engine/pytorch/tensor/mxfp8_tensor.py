@@ -35,15 +35,28 @@ class MXFP8Quantizer(Quantizer):
 
     dtype: TE_DType
 
+    """2D block scaling, only applicable for weights."""
+    with_2d_quantization: bool
+
+    """Double quantization: quantize rowwise, dequantize, then quantize columnwise."""
+    with_double_quantization: bool
+
     def __init__(
         self,
         fp8_dtype: TE_DType,
         *,
         rowwise: bool = True,
         columnwise: bool = True,
+        with_2d_quantization: bool = False,
+        with_double_quantization: bool = False,
     ) -> None:
         super().__init__(rowwise=rowwise, columnwise=columnwise)
         self.dtype = fp8_dtype
+        self.with_2d_quantization = with_2d_quantization
+        self.with_double_quantization = with_double_quantization
+        assert not (with_2d_quantization and with_double_quantization), (
+            "2D quantization and double quantization are mutually exclusive."
+        )
 
     def copy(self) -> MXFP8Quantizer:
         """Create shallow copy"""
@@ -52,11 +65,24 @@ class MXFP8Quantizer(Quantizer):
             fp8_dtype=self.dtype,
             rowwise=self.rowwise_usage,
             columnwise=self.columnwise_usage,
+            with_2d_quantization=self.with_2d_quantization,
+            with_double_quantization=self.with_double_quantization,
         )
         quantizer.internal = self.internal
         quantizer.optimize_for_gemm = self.optimize_for_gemm
 
         return quantizer
+
+    def _make_helper_quantizer(self, *, rowwise: bool, columnwise: bool) -> MXFP8Quantizer:
+        """Create a helper quantizer for double quantization steps."""
+        q = MXFP8Quantizer(
+            fp8_dtype=self.dtype,
+            rowwise=rowwise,
+            columnwise=columnwise,
+        )
+        q.internal = self.internal
+        q.optimize_for_gemm = self.optimize_for_gemm
+        return q
 
     def update_quantized(
         self,
@@ -80,11 +106,46 @@ class MXFP8Quantizer(Quantizer):
         # Update FP8 dtype
         dst._fp8_dtype = self.dtype
 
+        if self.with_double_quantization and self.columnwise_usage:
+            # Double quantization: re-quantize columnwise from dequantized rowwise data.
+            w_rq = dst.dequantize(dtype=src.dtype)
+            col_quantizer = self._make_helper_quantizer(rowwise=False, columnwise=True)
+            col_result = tex.quantize(w_rq, col_quantizer)
+            dst._columnwise_data.copy_(col_result._columnwise_data)
+            dst._columnwise_scale_inv.copy_(col_result._columnwise_scale_inv)
+
         return dst
 
     def quantize_impl(self, tensor: torch.Tensor) -> QuantizedTensor:
         """Quantize tensor implementation"""
-        return tex.quantize(tensor, self)
+        if not self.with_double_quantization or not self.columnwise_usage:
+            return tex.quantize(tensor, self)
+
+        # Double quantization:
+        # Step 1: Quantize rowwise only
+        rw_quantizer = self._make_helper_quantizer(rowwise=True, columnwise=False)
+        result_rw = tex.quantize(tensor, rw_quantizer)
+
+        # Step 2: Dequantize to get tensor with rowwise quantization noise baked in
+        w_rq = result_rw.dequantize(dtype=tensor.dtype)
+
+        # Step 3: Quantize the dequantized tensor columnwise only
+        cw_quantizer = self._make_helper_quantizer(rowwise=False, columnwise=True)
+        result_cw = tex.quantize(w_rq, cw_quantizer)
+
+        # Step 4: Combine rowwise from step 1 and columnwise from step 3
+        return MXFP8Tensor(
+            shape=tensor.shape,
+            dtype=tensor.dtype,
+            fp8_dtype=self.dtype,
+            rowwise_data=result_rw._rowwise_data,
+            rowwise_scale_inv=result_rw._rowwise_scale_inv,
+            columnwise_data=result_cw._columnwise_data,
+            columnwise_scale_inv=result_cw._columnwise_scale_inv,
+            quantizer=self,
+            requires_grad=tensor.requires_grad,
+            with_gemm_swizzled_scales=self.optimize_for_gemm,
+        )
 
     def is_quantizable(self, inp: torch.Tensor) -> bool:
         """Returns whether or not given inp can be quantized"""
@@ -163,49 +224,6 @@ class MXFP8Quantizer(Quantizer):
     def calibrate(self, tensor: torch.Tensor) -> None:
         # TODO(ksivamani): No calibration needed for mxfp8?
         pass
-
-    def get_scale_shape(
-        self,
-        shape: Iterable[int],
-        columnwise: bool,
-    ) -> Tuple[int, int]:
-        """Calculate the shape of the scaling tensor for MXFP8 1D blockwise quantization.
-
-        This method determines the shape of the scaling tensor needed for blockwise quantization,
-        taking into account the input tensor shape and whether columnwise scaling is used.
-
-        Parameters
-        ----------
-        shape : Iterable[int]
-            Shape of the input tensor to be quantized
-        columnwise : bool
-            Whether to use columnwise scaling (True) or rowwise scaling (False)
-
-        Returns
-        -------
-        Tuple[int, int]
-            Shape of the scaling tensor as (outer_dim, inner_dim)
-            For MXFP8 1D blockwise quantization, blocksize is 32
-        Swizzle kernel will be performed before GEMM to suit the need of CuBLAS.
-        CuBLAS doc: https://docs.nvidia.com/cuda/cublas/index.html#d-block-scaling-factors-layout
-        """
-        if columnwise:
-            # Columnwise: scale_inv shape is [prod(shape[:-1]) // BLOCK_SIZE, shape[-1]]
-            # with padding to multiples of [4, 128]
-            return (
-                round_up_to_nearest_multiple(math.prod(shape[:-1]) // MXFP8_BLOCK_SCALING_SIZE, 4),
-                round_up_to_nearest_multiple(shape[-1], 128),
-            )
-        # Rowwise: scale_inv shape is [prod(shape[:-1]), shape[-1] // BLOCK_SIZE]
-        # with padding to multiples of [128, 4]
-        return (
-            round_up_to_nearest_multiple(math.prod(shape[:-1]), 128),
-            round_up_to_nearest_multiple(shape[-1] // MXFP8_BLOCK_SCALING_SIZE, 4),
-        )
-
-    def get_columnwise_shape(self, rowwise_data_shape: Tuple[int, ...]) -> Tuple[int, ...]:
-        """Calculate the shape of the columnwise data for MXFP8 1D blockwise quantization."""
-        return rowwise_data_shape
 
     def create_tensor_from_data(
         self,
@@ -296,7 +314,7 @@ class MXFP8Tensor(MXFP8TensorStorage, QuantizedTensor):
         )
 
     def __repr__(self, *, tensor_contents=None):
-        return f"MXFP8Tensor(fp8_dtype={self._fp8_dtype}, data={self.dequantize()})"
+        return f"MXFP8Tensor(fp8_dtype={self._fp8_dtype}, data={self.dequantize(dtype=self.dtype)})"
 
     def dequantize(self, *, dtype: Optional[torch.dtype] = None) -> torch.Tensor:
         """
@@ -747,7 +765,7 @@ class MXFP8Tensor(MXFP8TensorStorage, QuantizedTensor):
                 columnwise_scale_inv=columnwise_scale_inv,
                 fp8_dtype=fp8_dtype,
                 dtype=param_dtype,
-                shape=(rowwise_data.shape if rowwise_data is not None else columnwise_data.shape),
+                shape=rowwise_data.shape if rowwise_data is not None else columnwise_data.shape,
                 quantizer=self._quantizer,
                 with_gemm_swizzled_scales=False,
             )
@@ -842,7 +860,6 @@ class MXFP8Tensor(MXFP8TensorStorage, QuantizedTensor):
                 )
                 # pylint: disable=unnecessary-dunder-call
                 super(MXFP8Tensor, type(self)).data.__set__(self, dummy_tensor)
-
             self._rowwise_data = tensor._rowwise_data
             self._columnwise_data = tensor._columnwise_data
             self._quantizer = tensor._quantizer.copy()
@@ -861,33 +878,6 @@ class MXFP8Tensor(MXFP8TensorStorage, QuantizedTensor):
 
     # Cast to FP8 when setting MXFP8Tensor.data
     data = property(_get_data, _set_data)
-
-    @property
-    def device(self):
-        """Return the device of the tensor. Define this to avoid expensive PyObject lookups."""
-        if self._rowwise_data is not None:
-            return self._rowwise_data.device
-        if self._columnwise_data is not None:
-            return self._columnwise_data.device
-        raise RuntimeError("MXFP8Tensor has no data!")
-
-    @property
-    def shape(self):
-        """Return the shape of the tensor. Define this to avoid expensive PyObject lookups."""
-        if self._rowwise_data is not None:
-            return self._rowwise_data.shape
-        if self._columnwise_data is not None:
-            return self._columnwise_data.shape
-        raise RuntimeError("MXFP8Tensor has no data!")
-
-    @property
-    def is_cuda(self):
-        """Return whether the tensor is on a CUDA device."""
-        if self._rowwise_data is not None:
-            return self._rowwise_data.is_cuda
-        if self._columnwise_data is not None:
-            return self._columnwise_data.is_cuda
-        raise RuntimeError("MXFP8Tensor has no data!")
 
 
 class _ViewFunc(torch.autograd.Function):
